@@ -850,7 +850,15 @@ async def test_promoting_delete_preserves_other_tenants_matching_stream_and_cand
             states = (await session.scalars(select(SDKSourceState))).all()
             assert len(states) == 2
             assert all(not state.is_deleted and state.revision == 1 for state in states)
-            assert set(await session.scalars(select(SDKSourceStateCandidate.run_id))) == set(runs)
+            original_ids = {state.owner_id: state.id for state in states}
+            candidates = (await session.scalars(select(SDKSourceStateCandidate))).all()
+            assert len(candidates) == 2
+            by_run = {candidate.run_id: candidate for candidate in candidates}
+            pending_id = by_run[runs[1]].id
+            for i, run_id in enumerate(runs):
+                intent = by_run[run_id]
+                assert intent.owner_id == owners[i] and intent.operation == "delete"
+                assert intent.base_revision == 1 and intent.base_state_data == {"cursor": i}
 
         async with sessions() as session:
             assert await complete_run_with_source_state_promotion(
@@ -860,13 +868,18 @@ async def test_promoting_delete_preserves_other_tenants_matching_stream_and_cand
         async with sessions() as session:
             states = (await session.scalars(select(SDKSourceState))).all()
             by_owner = {state.owner_id: state for state in states}
+            assert len(states) == 2
+            assert {state.owner_id: state.id for state in states} == original_ids
             deleted, pending = (by_owner[owner] for owner in owners)
             assert deleted.is_deleted and deleted.revision == 2 and deleted.state_data == {}
             assert not pending.is_deleted and pending.revision == 1
             assert pending.state_data == {"cursor": 1}
             candidate = (await session.scalars(select(SDKSourceStateCandidate))).one()
+            assert candidate.id == pending_id and candidate.base_revision == 1
             assert candidate.run_id == runs[1] and candidate.owner_id == owners[1]
             assert candidate.operation == "delete" and candidate.base_state_data == {"cursor": 1}
+            statuses = dict((await session.execute(select(Run.id, Run.status))).all())
+            assert statuses == {runs[0]: "completed", runs[1]: "running"}
     finally:
         await engine.dispose()
         async with admin_engine.begin() as connection:
