@@ -150,7 +150,8 @@ async def test_executor_failure_transition_passes_durable_lease_fence(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_failed_node_retry_restores_source_output_and_promotes_without_rerun(monkeypatch):
+@pytest.mark.parametrize("outcome", [NodeStatus.COMPLETED, NodeStatus.FAILED, NodeStatus.SKIPPED])
+async def test_failed_node_retry_restores_source_and_promotes_only_on_success(monkeypatch, outcome):
     graph_id, run_id, version_id = uuid4(), uuid4(), uuid4()
     run = Run(id=run_id, graph_id=graph_id, graph_version_id=version_id, status="failed")
     job = RunJob(id=uuid4(), run_id=run_id, status="leased", lease_owner="worker-1")
@@ -174,12 +175,13 @@ async def test_failed_node_retry_restores_source_output_and_promotes_without_rer
         node_type="writer",
         status=NodeStatus.FAILED.value,
     )
-    completed_node = RunNode(
+    retry_result = RunNode(
         run_id=run_id,
         node_id="destination",
         node_type="writer",
-        status=NodeStatus.COMPLETED.value,
-        output_data={"written": 1},
+        status=outcome.value,
+        output_data={"written": 1} if outcome == NodeStatus.COMPLETED else None,
+        error_message="writer unavailable" if outcome == NodeStatus.FAILED else None,
     )
     node_result = MagicMock()
     node_result.scalars.return_value.all.return_value = [failed_node]
@@ -190,14 +192,16 @@ async def test_failed_node_retry_restores_source_output_and_promotes_without_rer
     db.execute.side_effect = [node_result, owner_result, _scalar_result(run)]
 
     executor = MagicMock()
+    executor._fail_run = AsyncMock()
     executor._resolve_connections = AsyncMock(return_value={})
     executor._collect_inputs.return_value = ({"items": [{"id": "restored"}]}, [])
     executor_factory = MagicMock(return_value=executor)
     monkeypatch.setattr(run_job_executor, "DAGExecutor", executor_factory)
     monkeypatch.setattr(run_job_executor, "get_checkpoints", AsyncMock(return_value=[checkpoint]))
-    run_node = AsyncMock(return_value=completed_node)
+    run_node = AsyncMock(return_value=retry_result)
     monkeypatch.setattr(run_job_executor, "run_node_with_retry", run_node)
-    monkeypatch.setattr(run_job_executor, "save_checkpoint", AsyncMock())
+    save = AsyncMock()
+    monkeypatch.setattr(run_job_executor, "save_checkpoint", save)
     promote = AsyncMock(return_value=True)
     monkeypatch.setattr(run_job_executor, "complete_run_with_source_state_promotion", promote)
 
@@ -214,6 +218,21 @@ async def test_failed_node_retry_restores_source_output_and_promotes_without_rer
         completion_job_id=job.id,
         completion_lease_owner="worker-1",
     )
+    if outcome == NodeStatus.FAILED:
+        executor._fail_run.assert_awaited_once_with(
+            run,
+            "Retry failed at node destination: writer unavailable",
+            {"node_id": "destination", "error": "writer unavailable"},
+        )
+    else:
+        executor._fail_run.assert_not_awaited()
+
+    if outcome != NodeStatus.COMPLETED:
+        save.assert_not_awaited()
+        promote.assert_not_awaited()
+        return
+
+    save.assert_awaited_once()
     promote.assert_awaited_once_with(
         db,
         run_id,
