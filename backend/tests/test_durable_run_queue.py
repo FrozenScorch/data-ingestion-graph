@@ -249,6 +249,46 @@ async def test_finalizer_requeues_owned_job_instead_of_completing_paused_run():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("run_status", "expected"),
+    [
+        (RunStatus.RUNNING, RunJobStatus.QUEUED),
+        (RunStatus.PAUSED, RunJobStatus.QUEUED),
+        (RunStatus.COMPLETED, RunJobStatus.COMPLETED),
+        (RunStatus.FAILED, RunJobStatus.FAILED),
+    ],
+)
+async def test_graceful_release_preserves_retry_and_run_outcome(run_status, expected):
+    now = datetime.now(timezone.utc)
+    error = "retry failed" if run_status == RunStatus.FAILED else None
+    run = Run(id=uuid4(), graph_id=uuid4(), status=run_status.value, error_message=error)
+    job = RunJob(
+        id=uuid4(),
+        run_id=run.id,
+        job_type=RunJobType.RETRY_FAILED.value,
+        status=RunJobStatus.LEASED.value,
+        lease_owner="worker-1",
+        lease_expires_at=now + timedelta(seconds=60),
+        heartbeat_at=now,
+        attempt_count=2,
+    )
+    db = AsyncMock()
+    db.execute = AsyncMock(side_effect=[scalar_result(job), scalar_result(run)])
+
+    assert await release_run_job(db, job_id=job.id, worker_id="worker-1")
+
+    assert job.status == expected.value
+    assert job.job_type == RunJobType.RETRY_FAILED.value
+    assert job.attempt_count == 2
+    assert job.lease_owner is None and job.lease_expires_at is None
+    assert job.last_error == error
+    assert (job.heartbeat_at is None) == (expected == RunJobStatus.QUEUED)
+    assert run.status == run_status.value
+    db.commit.assert_awaited_once()
+    db.rollback.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_graceful_release_without_owned_lease_does_not_touch_run():
     db = AsyncMock()
     db.execute = AsyncMock(return_value=scalar_result(None))
