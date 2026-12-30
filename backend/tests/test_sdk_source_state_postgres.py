@@ -795,3 +795,109 @@ async def test_concurrent_stale_candidate_cannot_regress_newer_committed_state()
         async with admin_engine.begin() as connection:
             await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         await admin_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_promoting_delete_preserves_other_tenants_matching_stream_and_candidate():
+    schema = f"sdk_delete_{uuid4().hex}"
+    engine = create_async_engine(
+        TEST_DATABASE_URL,
+        connect_args={"server_settings": {"search_path": schema}},
+    )
+    admin_engine = create_async_engine(TEST_DATABASE_URL)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    owners = [uuid4(), uuid4()]
+    runs = [uuid4(), uuid4()]
+    jobs = [uuid4(), uuid4()]
+
+    try:
+        await _create_schema(admin_engine, schema)
+        for i, owner_id in enumerate(owners):
+            graph_id = uuid4()
+            async with sessions() as session:
+                await _seed_run(
+                    session,
+                    owner_id=owner_id,
+                    graph_id=graph_id,
+                    run_id=runs[i],
+                    job_id=jobs[i],
+                    worker=f"worker-{i}",
+                )
+                session.add(
+                    SDKSourceState(
+                        owner_id=owner_id,
+                        graph_id=graph_id,
+                        node_id="documents",
+                        source="local_documents",
+                        stream="upload-1",
+                        state_data={"cursor": i},
+                    )
+                )
+                await session.commit()
+                store = _store(
+                    session,
+                    run_id=runs[i],
+                    owner_id=owner_id,
+                    graph_id=graph_id,
+                    job_id=jobs[i],
+                    worker=f"worker-{i}",
+                )
+                await store.acquire_lock()
+                await store.delete(store.pipeline_key, "local_documents", "upload-1")
+                await session.commit()
+
+        async with sessions() as session:
+            states = (await session.scalars(select(SDKSourceState))).all()
+            assert len(states) == 2
+            assert all(not state.is_deleted and state.revision == 1 for state in states)
+            original_ids = {state.owner_id: state.id for state in states}
+            candidates = (await session.scalars(select(SDKSourceStateCandidate))).all()
+            assert len(candidates) == 2
+            by_run = {candidate.run_id: candidate for candidate in candidates}
+            pending_id = by_run[runs[1]].id
+            for i, run_id in enumerate(runs):
+                intent = by_run[run_id]
+                assert intent.owner_id == owners[i] and intent.operation == "delete"
+                assert intent.base_revision == 1 and intent.base_state_data == {"cursor": i}
+
+        async with sessions() as session:
+            assert await complete_run_with_source_state_promotion(
+                session, runs[0], job_id=jobs[0], lease_owner="worker-0"
+            )
+
+        async with sessions() as session:
+            states = (await session.scalars(select(SDKSourceState))).all()
+            by_owner = {state.owner_id: state for state in states}
+            assert len(states) == 2
+            assert {state.owner_id: state.id for state in states} == original_ids
+            deleted, pending = (by_owner[owner] for owner in owners)
+            assert deleted.is_deleted and deleted.revision == 2 and deleted.state_data == {}
+            assert not pending.is_deleted and pending.revision == 1
+            assert pending.state_data == {"cursor": 1}
+            candidate = (await session.scalars(select(SDKSourceStateCandidate))).one()
+            assert candidate.id == pending_id and candidate.base_revision == 1
+            assert candidate.run_id == runs[1] and candidate.owner_id == owners[1]
+            assert candidate.operation == "delete" and candidate.base_state_data == {"cursor": 1}
+            statuses = dict((await session.execute(select(Run.id, Run.status))).all())
+            assert statuses == {runs[0]: "completed", runs[1]: "running"}
+
+        # The untouched candidate must still be promotable under its original lease.
+        async with sessions() as session:
+            assert await complete_run_with_source_state_promotion(
+                session, runs[1], job_id=jobs[1], lease_owner="worker-1"
+            )
+
+        async with sessions() as session:
+            states = (await session.scalars(select(SDKSourceState))).all()
+            assert len(states) == 2
+            assert {state.owner_id: state.id for state in states} == original_ids
+            for state in states:
+                assert state.is_deleted and state.revision == 2 and state.state_data == {}
+            assert await session.scalar(select(func.count(SDKSourceStateCandidate.id))) == 0
+            statuses = dict((await session.execute(select(Run.id, Run.status))).all())
+            assert statuses == {runs[0]: "completed", runs[1]: "completed"}
+    finally:
+        await engine.dispose()
+        async with admin_engine.begin() as connection:
+            await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        await admin_engine.dispose()
