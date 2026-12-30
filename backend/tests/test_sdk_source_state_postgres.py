@@ -8,14 +8,20 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
-from app.models.execution import Run
+from app.api.executions import retry_failed_run
+from app.models.execution import Run, RunJob, RunJobType
 from app.models.sdk_source_state import SDKSourceState, SDKSourceStateCandidate
 from app.services.execution_service import (
     RunFailureLeaseError,
     cancel_run,
     fail_run_if_running,
 )
-from app.services.run_queue_service import heartbeat_run_job
+from app.services.run_queue_service import (
+    claim_run_job,
+    finalize_run_job,
+    heartbeat_run_job,
+    mark_run_failed_if_owned,
+)
 from app.services.sdk_source_state_service import (
     RunCompletionLeaseError,
     SDKSourceStateLeaseError,
@@ -188,6 +194,66 @@ def _store(
         job_id=job_id,
         lease_owner=worker,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reclaimed", [False, True], ids=["queued", "claimed"])
+async def test_stale_finalizer_cannot_consume_a_retry(reclaimed):
+    schema = f"sdk_retry_{uuid4().hex}"
+    engine = create_async_engine(
+        TEST_DATABASE_URL,
+        connect_args={"server_settings": {"search_path": schema}},
+    )
+    admin_engine = create_async_engine(TEST_DATABASE_URL)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    owner_id, graph_id, run_id, job_id = uuid4(), uuid4(), uuid4(), uuid4()
+
+    try:
+        await _create_schema(admin_engine, schema)
+        async with sessions() as old:
+            await _seed_run(
+                old, owner_id=owner_id, graph_id=graph_id, run_id=run_id,
+                job_id=job_id, worker="original",
+            )
+            run = await old.get(Run, run_id)
+            run.graph_version_id = uuid4()
+            await old.commit()
+            # Hold the stale ORM object across the retry transaction.
+            cached = await old.get(RunJob, job_id)
+            assert await mark_run_failed_if_owned(
+                old, job_id=job_id, run_id=run_id, worker_id="original", error="failed"
+            )
+
+            async with sessions() as retry:
+                await retry_failed_run(
+                    run_id=run_id, db=retry, current_user={"role": "user", "user_id": owner_id}
+                )
+            if reclaimed:
+                async with sessions() as replacement:
+                    claimed = await claim_run_job(
+                        replacement, worker_id="replacement", lease_seconds=300
+                    )
+                    assert claimed is not None and claimed.id == job_id
+
+            assert cached.lease_owner == "original"
+            outcome = await finalize_run_job(
+                old, job_id=job_id, run_id=run_id, worker_id="original", error="late failure"
+            )
+            assert outcome == "lost"
+
+        async with sessions() as reader:
+            job = await reader.get(RunJob, job_id)
+            run = await reader.get(Run, run_id)
+            assert run.status == "pending" and run.error_message is None
+            assert job.job_type == RunJobType.RETRY_FAILED.value
+            assert job.last_error is None
+            assert job.status == ("leased" if reclaimed else "queued")
+            assert job.lease_owner == ("replacement" if reclaimed else None)
+    finally:
+        await engine.dispose()
+        async with admin_engine.begin() as connection:
+            await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        await admin_engine.dispose()
 
 
 @pytest.mark.asyncio
