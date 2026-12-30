@@ -880,6 +880,22 @@ async def test_promoting_delete_preserves_other_tenants_matching_stream_and_cand
             assert candidate.operation == "delete" and candidate.base_state_data == {"cursor": 1}
             statuses = dict((await session.execute(select(Run.id, Run.status))).all())
             assert statuses == {runs[0]: "completed", runs[1]: "running"}
+
+        # The untouched candidate must still be promotable under its original lease.
+        async with sessions() as session:
+            assert await complete_run_with_source_state_promotion(
+                session, runs[1], job_id=jobs[1], lease_owner="worker-1"
+            )
+
+        async with sessions() as session:
+            states = (await session.scalars(select(SDKSourceState))).all()
+            assert len(states) == 2
+            assert {state.owner_id: state.id for state in states} == original_ids
+            for state in states:
+                assert state.is_deleted and state.revision == 2 and state.state_data == {}
+            assert await session.scalar(select(func.count(SDKSourceStateCandidate.id))) == 0
+            statuses = dict((await session.execute(select(Run.id, Run.status))).all())
+            assert statuses == {runs[0]: "completed", runs[1]: "completed"}
     finally:
         await engine.dispose()
         async with admin_engine.begin() as connection:
