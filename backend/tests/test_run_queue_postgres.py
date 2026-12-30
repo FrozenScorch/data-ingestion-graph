@@ -17,6 +17,7 @@ from app.services.run_queue_service import (
     heartbeat_run_job,
     mark_run_failed_if_owned,
     recover_orphaned_runs,
+    release_run_job,
     utc_now,
 )
 from sqlalchemy import text
@@ -143,6 +144,10 @@ async def test_postgres_claim_is_exclusive_and_expired_lease_is_reclaimed():
         assert reclaimed.lease_owner == replacement_owner
         assert reclaimed.status == RunJobStatus.LEASED.value
         assert reclaimed.attempt_count == 2
+
+        # A late shutdown must leave the replacement worker's lease intact.
+        async with sessions() as db:
+            assert not await release_run_job(db, job_id=job_id, worker_id=original_owner)
 
         async with sessions() as db:
             assert not await heartbeat_run_job(

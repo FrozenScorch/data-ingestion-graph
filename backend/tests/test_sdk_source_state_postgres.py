@@ -8,14 +8,14 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
-from app.models.execution import Run
+from app.models.execution import Run, RunJob
 from app.models.sdk_source_state import SDKSourceState, SDKSourceStateCandidate
 from app.services.execution_service import (
     RunFailureLeaseError,
     cancel_run,
     fail_run_if_running,
 )
-from app.services.run_queue_service import heartbeat_run_job
+from app.services.run_queue_service import heartbeat_run_job, release_run_job
 from app.services.sdk_source_state_service import (
     RunCompletionLeaseError,
     SDKSourceStateLeaseError,
@@ -790,6 +790,63 @@ async def test_concurrent_stale_candidate_cannot_regress_newer_committed_state()
             assert await session.scalar(select(func.count(SDKSourceStateCandidate.id))) == 1
             run = await session.get(Run, older_run)
             assert run is not None and run.status == "running"
+    finally:
+        await engine.dispose()
+        async with admin_engine.begin() as connection:
+            await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        await admin_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("run_status", "expected_job_status"),
+    [
+        ("pending", "queued"),
+        ("running", "queued"),
+        ("paused", "queued"),
+        ("completed", "completed"),
+        ("cancelled", "completed"),
+        ("superseded", "completed"),
+        ("failed", "failed"),
+    ],
+)
+async def test_shutdown_release_respects_committed_run_status(run_status, expected_job_status):
+    schema = f"sdk_release_{uuid4().hex}"
+    engine = create_async_engine(
+        TEST_DATABASE_URL,
+        connect_args={"server_settings": {"search_path": schema}},
+    )
+    admin_engine = create_async_engine(TEST_DATABASE_URL)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    run_id, job_id = uuid4(), uuid4()
+    try:
+        await _create_schema(admin_engine, schema)
+        async with sessions() as db:
+            await _seed_run(
+                db,
+                owner_id=uuid4(),
+                graph_id=uuid4(),
+                run_id=run_id,
+                job_id=job_id,
+                worker="owner",
+            )
+            run = await db.get(Run, run_id)
+            run.status = run_status
+            run.error_message = "failed before shutdown" if run_status == "failed" else None
+            await db.commit()
+
+        async with sessions() as db:
+            assert not await release_run_job(db, job_id=job_id, worker_id="stale")
+        async with sessions() as db:
+            assert await release_run_job(db, job_id=job_id, worker_id="owner")
+        async with sessions() as db:
+            assert not await release_run_job(db, job_id=job_id, worker_id="owner")
+            job = await db.get(RunJob, job_id)
+            assert job.status == expected_job_status
+            assert job.lease_owner is None and job.lease_expires_at is None
+            assert job.last_error == run.error_message
+            assert (job.heartbeat_at is None) == (expected_job_status == "queued")
+            assert (await db.get(Run, run_id)).status == run_status
     finally:
         await engine.dispose()
         async with admin_engine.begin() as connection:
