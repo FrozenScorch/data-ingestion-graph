@@ -249,18 +249,14 @@ async def test_finalizer_requeues_owned_job_instead_of_completing_paused_run():
 
 
 @pytest.mark.asyncio
-async def test_graceful_release_is_fenced_by_lease_owner():
+async def test_graceful_release_without_owned_lease_does_not_touch_run():
     db = AsyncMock()
-    db.execute = AsyncMock(return_value=SimpleNamespace(rowcount=1))
+    db.execute = AsyncMock(return_value=scalar_result(None))
 
-    released = await release_run_job(
-        db,
-        job_id=uuid4(),
-        worker_id="worker-1",
-    )
-
-    assert released is True
-    db.commit.assert_awaited_once()
+    assert not await release_run_job(db, job_id=uuid4(), worker_id="worker-1")
+    db.execute.assert_awaited_once()
+    db.rollback.assert_awaited_once()
+    db.commit.assert_not_awaited()
 
 
 def test_worker_configuration_keeps_heartbeat_below_half_lease():

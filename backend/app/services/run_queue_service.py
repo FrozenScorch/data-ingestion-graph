@@ -298,21 +298,55 @@ async def release_run_job(
     job_id: UUID,
     worker_id: str,
 ) -> bool:
-    """Return an owned lease to the queue during graceful worker shutdown."""
+    """Release an owned lease without requeuing a run that already finished."""
+    # Match the job-then-run lock order used by retry, resume and finalization.
     result = await db.execute(
-        update(RunJob)
+        select(RunJob)
         .where(
             RunJob.id == job_id,
             RunJob.status == RunJobStatus.LEASED.value,
             RunJob.lease_owner == worker_id,
         )
-        .values(
-            status=RunJobStatus.QUEUED.value,
-            available_at=utc_now(),
-            lease_owner=None,
-            lease_expires_at=None,
-            heartbeat_at=None,
-        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
+    job = result.scalar_one_or_none()
+    if job is None:
+        await db.rollback()
+        return False
+
+    result = await db.execute(
+        select(Run)
+        .where(Run.id == job.run_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    run = result.scalar_one_or_none()
+    if run is None:
+        await db.rollback()
+        return False
+
+    now = utc_now()
+    if run.status in (RunStatus.PENDING.value, RunStatus.RUNNING.value, RunStatus.PAUSED.value):
+        job.status = RunJobStatus.QUEUED.value
+        job.available_at = now
+        job.heartbeat_at = None
+    elif run.status in (
+        RunStatus.COMPLETED.value,
+        RunStatus.CANCELLED.value,
+        RunStatus.SUPERSEDED.value,
+        RunStatus.FAILED.value,
+    ):
+        # As in normal dispatch, the job records worker failure separately
+        # from cancellation or supersession of the run.
+        failed = run.status == RunStatus.FAILED.value
+        job.status = RunJobStatus.FAILED.value if failed else RunJobStatus.COMPLETED.value
+        job.last_error = run.error_message if failed else None
+        job.heartbeat_at = now
+    else:
+        await db.rollback()
+        return False
+    job.lease_owner = None
+    job.lease_expires_at = None
     await db.commit()
-    return bool(result.rowcount)
+    return True
