@@ -30,7 +30,8 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.asyncio
-async def test_postgres_claim_is_exclusive_and_expired_lease_is_reclaimed():
+@pytest.mark.parametrize("paused_job_type", ["full", "retry_failed"])
+async def test_postgres_claim_is_exclusive_and_expired_lease_is_reclaimed(paused_job_type):
     schema = f"run_queue_{uuid4().hex}"
     engine = create_async_engine(
         TEST_DATABASE_URL,
@@ -187,10 +188,15 @@ async def test_postgres_claim_is_exclusive_and_expired_lease_is_reclaimed():
                     f"""
                     INSERT INTO "{schema}".run_jobs
                         (id, run_id, job_type, status, available_at)
-                    VALUES (:job_id, :run_id, 'full', 'queued', :available_at)
+                    VALUES (:job_id, :run_id, :job_type, 'queued', :available_at)
                     """
                 ),
-                {"job_id": paused_job_id, "run_id": paused_run_id, "available_at": now},
+                {
+                    "job_id": paused_job_id,
+                    "run_id": paused_run_id,
+                    "job_type": paused_job_type,
+                    "available_at": now,
+                },
             )
 
         async with sessions() as db:
@@ -212,6 +218,8 @@ async def test_postgres_claim_is_exclusive_and_expired_lease_is_reclaimed():
                 now=utc_now(),
             )
             assert resumed_job is not None and resumed_job.id == paused_job_id
+            assert resumed_job.job_type == paused_job_type
+            assert resumed_job.attempt_count == 1
 
         async with sessions() as db:
             paused = await pause_run(db, paused_run_id)
@@ -228,7 +236,7 @@ async def test_postgres_claim_is_exclusive_and_expired_lease_is_reclaimed():
                 await conn.execute(
                     text(
                         f"""
-                        SELECT r.status, j.status, j.lease_owner
+                        SELECT r.status, j.status, j.lease_owner, j.job_type, j.attempt_count
                         FROM "{schema}".runs r
                         JOIN "{schema}".run_jobs j ON j.run_id = r.id
                         WHERE r.id = :run_id
@@ -237,7 +245,20 @@ async def test_postgres_claim_is_exclusive_and_expired_lease_is_reclaimed():
                     {"run_id": paused_run_id},
                 )
             ).one()
-        assert paused_state == ("paused", "queued", None)
+        assert paused_state == ("paused", "queued", None, paused_job_type, 1)
+
+        # Reclaim the same work before introducing other eligible jobs.
+        async with sessions() as db:
+            assert await claim_run_job(db, worker_id="early-worker", lease_seconds=60) is None
+        async with sessions() as db:
+            resumed = await resume_run(db, paused_run_id)
+            assert resumed is not None and resumed.status == "running"
+        async with sessions() as db:
+            next_job = await claim_run_job(db, worker_id="next-worker", lease_seconds=60)
+            assert next_job is not None and next_job.id == paused_job_id
+            assert next_job.job_type == paused_job_type
+            assert next_job.attempt_count == 2
+            assert next_job.lease_owner == "next-worker"
 
         orphaned_run_id = uuid4()
         async with admin_engine.begin() as conn:
