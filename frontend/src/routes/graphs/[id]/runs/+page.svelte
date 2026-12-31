@@ -1,10 +1,10 @@
 <script lang="ts">
-  import { page } from '$app/stores';
+  import { page } from '$app/state';
   import { onMount } from 'svelte';
   import { execution } from '$lib/stores';
   import type { RunStatus } from '$lib/types';
 
-  let graphId = $derived($page.params.id ?? '');
+  let graphId = $derived(page.params.id ?? '');
 
   onMount(() => {
     execution.listRuns(graphId);
