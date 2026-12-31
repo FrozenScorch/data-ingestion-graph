@@ -220,3 +220,59 @@ async def test_failed_node_retry_restores_source_output_and_promotes_without_rer
         job_id=job.id,
         lease_owner="worker-1",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_output", [{"output": "saved"}, {}])
+@pytest.mark.parametrize("retry_output", [None, {}, {"output": "fresh"}])
+async def test_retry_does_not_resurrect_stale_inputs(monkeypatch, source_output, retry_output):
+    run = Run(id=uuid4(), graph_id=uuid4(), graph_version_id=uuid4(), status="pending")
+    job = RunJob(id=uuid4(), run_id=run.id, status="leased", lease_owner="worker-1")
+    db = AsyncMock()
+    db.get.return_value = SimpleNamespace(
+        graph_id=run.graph_id,
+        nodes_data={
+            "source": {"type": "sdk_document_source"},
+            "transform": {"type": "transform"},
+            "writer": {"type": "writer"},
+        },
+        edges_data=[
+            {"source": "source", "target": "transform"},
+            {"source": "transform", "target": "writer"},
+        ],
+        node_configs={},
+    )
+    nodes = MagicMock()
+    nodes.scalars.return_value.all.return_value = [
+        RunNode(node_id="transform", status=NodeStatus.FAILED.value)
+    ]
+    db.execute.side_effect = [nodes, _scalar_result(uuid4()), _scalar_result(run)]
+
+    def checkpoint(node_id, output):
+        return SimpleNamespace(checkpoint_type="post_exec", node_id=node_id, node_output=output)
+
+    # get_checkpoints returns newest first. An empty result supersedes older data.
+    checkpoints = [
+        checkpoint("source", source_output),
+        checkpoint("source", {"output": "obsolete"}),
+        checkpoint("transform", {"output": "obsolete"}),
+    ]
+    monkeypatch.setattr(run_job_executor, "get_checkpoints", AsyncMock(return_value=checkpoints))
+    monkeypatch.setattr(DAGExecutor, "_resolve_connections", AsyncMock(return_value={}))
+    execute = AsyncMock(side_effect=[
+        RunNode(status=NodeStatus.COMPLETED.value, output_data=retry_output),
+        RunNode(status=NodeStatus.COMPLETED.value, output_data={"written": 1}),
+    ])
+    monkeypatch.setattr(run_job_executor, "run_node_with_retry", execute)
+    monkeypatch.setattr(run_job_executor, "save_checkpoint", AsyncMock())
+    promote = AsyncMock(return_value=True)
+    monkeypatch.setattr(run_job_executor, "complete_run_with_source_state_promotion", promote)
+
+    await run_job_executor._execute_failed_nodes(db, run, job, None)
+
+    transform, writer = (call.kwargs for call in execute.await_args_list)
+    assert transform["node_id"] == "transform"
+    assert transform["input_data"] == ({"input": "saved"} if source_output else {})
+    assert writer["node_id"] == "writer"
+    assert writer["input_data"] == ({"input": "fresh"} if retry_output else {})
+    promote.assert_awaited_once()
