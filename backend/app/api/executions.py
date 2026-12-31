@@ -2,6 +2,7 @@
 Execution API routes: run creation, management, and retrieval.
 """
 
+from typing import Annotated
 from uuid import UUID
 
 from app.db.session import get_session
@@ -9,9 +10,13 @@ from app.engine.graph_data import unpack_version_data
 from app.middleware.auth import get_current_user
 from app.models.execution import Run, RunJob, RunJobType
 from app.schemas.execution import (
+    RunCompareResponse,
+    RunCompareRunSummary,
+    RunCompareSummary,
     RunCreate,
     RunDetailResponse,
     RunListResponse,
+    RunNodeComparison,
     RunNodeResponse,
     RunResponse,
 )
@@ -145,6 +150,141 @@ async def get_run_detail(
     return RunDetailResponse(
         run=RunResponse.model_validate(run),
         run_nodes=run_nodes,
+    )
+
+
+def _build_node_comparison(
+    base_nodes: list, other_nodes: list
+) -> tuple[list[RunNodeComparison], RunCompareSummary]:
+    """Diff two run-node lists by node_id.
+
+    Only node identity, type, status, duration_ms, and attempt_count are read from the run nodes;
+    payload columns (input_data/output_data) are intentionally ignored so the
+    comparison response can never leak node data.
+    """
+    base_by_node = {node.node_id: node for node in base_nodes}
+    other_by_node = {node.node_id: node for node in other_nodes}
+    if len(base_by_node) != len(base_nodes) or len(other_by_node) != len(other_nodes):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Multiple records for a node make this comparison ambiguous",
+        )
+    all_node_ids = sorted(set(base_by_node) | set(other_by_node))
+
+    entries: list[RunNodeComparison] = []
+    summary = {
+        "nodes_compared": 0,
+        "only_in_base": 0,
+        "only_in_other": 0,
+        "status_changed": 0,
+        "duration_changed": 0,
+        "attempt_count_changed": 0,
+    }
+    for node_id in all_node_ids:
+        base_node = base_by_node.get(node_id)
+        other_node = other_by_node.get(node_id)
+        base_status = base_node.status if base_node else None
+        other_status = other_node.status if other_node else None
+        base_duration = base_node.duration_ms if base_node else None
+        other_duration = other_node.duration_ms if other_node else None
+        base_attempts = base_node.attempt_count if base_node else None
+        other_attempts = other_node.attempt_count if other_node else None
+
+        if base_node is not None and other_node is not None:
+            summary["nodes_compared"] += 1
+            status_changed = base_status != other_status
+            duration_changed = base_duration != other_duration
+            attempts_changed = base_attempts != other_attempts
+            if status_changed:
+                summary["status_changed"] += 1
+            if duration_changed:
+                summary["duration_changed"] += 1
+            if attempts_changed:
+                summary["attempt_count_changed"] += 1
+        else:
+            status_changed = False
+            duration_changed = False
+            attempts_changed = False
+            if base_node is not None:
+                summary["only_in_base"] += 1
+            else:
+                summary["only_in_other"] += 1
+
+        entries.append(
+            RunNodeComparison(
+                node_id=node_id,
+                base_node_type=base_node.node_type if base_node else None,
+                other_node_type=other_node.node_type if other_node else None,
+                present_in_base=base_node is not None,
+                present_in_other=other_node is not None,
+                base_status=base_status,
+                other_status=other_status,
+                status_changed=status_changed,
+                base_duration_ms=base_duration,
+                other_duration_ms=other_duration,
+                duration_delta_ms=(
+                    other_duration - base_duration
+                    if base_duration is not None and other_duration is not None
+                    else None
+                ),
+                duration_changed=duration_changed,
+                base_attempt_count=base_attempts,
+                other_attempt_count=other_attempts,
+                attempt_count_delta=(
+                    other_attempts - base_attempts
+                    if base_attempts is not None and other_attempts is not None
+                    else None
+                ),
+                attempt_count_changed=attempts_changed,
+            )
+        )
+    return entries, RunCompareSummary(**summary)
+
+
+@router.get(
+    "/api/executions/{base_run_id}/compare/{other_run_id}",
+    response_model=RunCompareResponse,
+)
+async def compare_runs(
+    base_run_id: UUID,
+    other_run_id: UUID,
+    db: Annotated[AsyncSession, Depends(get_session)],
+    current_user: Annotated[dict, Depends(get_current_user)],
+):
+    """Compare two runs of the same graph by node status, duration, and attempts.
+
+    The response contains only non-payload comparison data. Node input and
+    output payloads are never read into the response, and run-level
+    trigger payloads / error messages are excluded.
+    """
+    if base_run_id == other_run_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot compare a run with itself",
+        )
+
+    base_run = await get_run(db, base_run_id, load_nodes=True)
+    if not base_run:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Run not found")
+    await _check_run_access(base_run, current_user, db)
+
+    other_run = await get_run(db, other_run_id, load_nodes=True)
+    if not other_run:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Run not found")
+    await _check_run_access(other_run, current_user, db)
+
+    if base_run.graph_id != other_run.graph_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Runs belong to different graphs and cannot be compared",
+        )
+
+    nodes, summary = _build_node_comparison(base_run.run_nodes, other_run.run_nodes)
+    return RunCompareResponse(
+        base_run=RunCompareRunSummary.model_validate(base_run),
+        other_run=RunCompareRunSummary.model_validate(other_run),
+        nodes=nodes,
+        summary=summary,
     )
 
 
