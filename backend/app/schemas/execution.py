@@ -55,6 +55,65 @@ class RunDetailResponse(BaseModel):
     run_nodes: list[RunNodeResponse] = Field(default_factory=list)
 
 
+class RunCompareRunSummary(BaseModel):
+    """Non-sensitive run header used by the comparison endpoint.
+
+    Deliberately excludes payload-bearing fields (trigger_payload,
+    error_message) so a comparison never leaks run-level data.
+    """
+
+    id: UUID
+    graph_id: UUID
+    graph_version_id: UUID | None = None
+    trigger_type: str
+    status: str
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class RunNodeComparison(BaseModel):
+    """Per-node diff between two runs of the same graph.
+
+    Only node identity, type, status, duration, and attempt counters are exposed; node
+    input_data/output_data payloads are never serialized here.
+    """
+
+    node_id: str
+    base_node_type: str | None = None
+    other_node_type: str | None = None
+    present_in_base: bool
+    present_in_other: bool
+    base_status: str | None = None
+    other_status: str | None = None
+    status_changed: bool
+    base_duration_ms: int | None = None
+    other_duration_ms: int | None = None
+    duration_delta_ms: int | None = None
+    duration_changed: bool
+    base_attempt_count: int | None = None
+    other_attempt_count: int | None = None
+    attempt_count_delta: int | None = None
+    attempt_count_changed: bool
+
+
+class RunCompareSummary(BaseModel):
+    nodes_compared: int
+    only_in_base: int
+    only_in_other: int
+    status_changed: int
+    duration_changed: int
+    attempt_count_changed: int
+
+
+class RunCompareResponse(BaseModel):
+    base_run: RunCompareRunSummary
+    other_run: RunCompareRunSummary
+    nodes: list[RunNodeComparison] = Field(default_factory=list)
+    summary: RunCompareSummary
+
+
 class RunControlRequest(BaseModel):
     """Request body for run control operations (cancel, pause, resume, retry)."""
     pass  # No additional parameters needed for Phase 1
