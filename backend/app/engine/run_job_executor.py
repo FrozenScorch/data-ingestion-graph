@@ -74,16 +74,6 @@ async def _execute_failed_nodes(
     db: AsyncSession, run: Run, job: RunJob, ws_manager: Any
 ) -> None:
     nodes, edges, node_configs = await _load_version(db, run)
-    checkpoints = await get_checkpoints(db, run.id)
-    restored_outputs: dict[str, Any] = {}
-    for checkpoint in checkpoints:
-        if (
-            checkpoint.checkpoint_type == CheckpointType.POST_EXEC.value
-            and checkpoint.node_output
-            and checkpoint.node_id not in restored_outputs
-        ):
-            restored_outputs[checkpoint.node_id] = checkpoint.node_output
-
     node_result = await db.execute(
         select(RunNode).where(RunNode.run_id == run.id).order_by(RunNode.created_at.desc())
     )
@@ -113,6 +103,19 @@ async def _execute_failed_nodes(
             if target and target not in nodes_to_reexecute:
                 nodes_to_reexecute.add(target)
                 frontier.append(target)
+
+    # Rerun nodes must supply fresh outputs. For the remaining nodes, the
+    # newest post-execution checkpoint wins even when it contains no output.
+    restored_outputs: dict[str, Any] = {}
+    seen = set(nodes_to_reexecute)
+    for checkpoint in await get_checkpoints(db, run.id):
+        if checkpoint.checkpoint_type != CheckpointType.POST_EXEC.value:
+            continue
+        if checkpoint.node_id in seen:
+            continue
+        seen.add(checkpoint.node_id)
+        if checkpoint.node_output:
+            restored_outputs[checkpoint.node_id] = checkpoint.node_output
 
     owner_result = await db.execute(select(Graph.owner_id).where(Graph.id == run.graph_id))
     owner_id = owner_result.scalar_one_or_none()
