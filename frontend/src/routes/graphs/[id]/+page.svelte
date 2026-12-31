@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { page } from '$app/stores';
+  import { page } from '$app/state';
   import { onMount } from 'svelte';
   import { graph, execution, nodeRegistry } from '$lib/stores';
   import GraphCanvas from '$lib/components/graph/GraphCanvas.svelte';
@@ -11,7 +11,7 @@
 
   let showConfigPanel = $state(false);
   let showTriggerCenter = $state(false);
-  let graphId = $derived($page.params.id ?? '');
+  let graphId = $derived(page.params.id ?? '');
 
   onMount(() => {
     void Promise.all([

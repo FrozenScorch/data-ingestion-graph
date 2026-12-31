@@ -2,7 +2,7 @@
   import { auth, clearAllStores } from '$lib/stores';
   import { goto } from '$app/navigation';
   import { onMount } from 'svelte';
-  import { page } from '$app/stores';
+  import { page } from '$app/state';
   import '../app.css';
 
   let { children } = $props();
@@ -15,14 +15,14 @@
 
   // Auth guard: redirect to login if not authenticated (except login page)
   $effect(() => {
-    const currentPath = $page.url.pathname;
+    const currentPath = page.url.pathname;
     if (!auth.isAuthenticated && currentPath !== '/login') {
       goto('/login');
     }
   });
 </script>
 
-{#if !$page.url.pathname.startsWith('/login')}
+{#if !page.url.pathname.startsWith('/login')}
   <div class="h-screen flex flex-col bg-gray-950 text-gray-100 overflow-hidden">
     <!-- Header -->
     <header class="h-11 border-b border-gray-800 bg-gray-950 flex items-center justify-between px-4 shrink-0">

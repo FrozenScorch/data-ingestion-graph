@@ -1,13 +1,13 @@
 <script lang="ts">
-  import { page } from '$app/stores';
+  import { page } from '$app/state';
   import { onMount } from 'svelte';
   import { execution } from '$lib/stores';
   import { executionService, type QueryHit } from '$lib/services/executionService.js';
   import LineageViewer from '$lib/components/ui/LineageViewer.svelte';
   import type { NodeRunStatus, RunNode } from '$lib/types';
 
-  let graphId = $derived($page.params.id ?? '');
-  let runId = $derived($page.params.runId ?? '');
+  let graphId = $derived(page.params.id ?? '');
+  let runId = $derived(page.params.runId ?? '');
 
   // Track which nodes have their preview expanded
   let expandedNodes = $state<Set<string>>(new Set());

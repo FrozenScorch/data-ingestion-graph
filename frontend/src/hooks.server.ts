@@ -1,4 +1,4 @@
-import type { Handle } from '@sveltejs/kit';
+import type { Handle } from '@sveltejs/kit/hooks';
 
 const API_HOST = process.env.API_HOST || 'http://localhost:8040';
 
